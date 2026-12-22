@@ -1,0 +1,185 @@
+name: Build Telegram Mod
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Download Telegram
+        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/DrKLO/Telegram.git tg
+
+      - name: Install Android tools
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
+
+      - name: Apply mod
+        working-directory: tg
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          cat > mod.py <<'EOF'
+          import os, re, sys
+
+          def patch(path, pattern, repl, count=1):
+              s = open(path, encoding='utf-8').read()
+              s, n = re.subn(pattern, repl, s, count=count)
+              if n == 0:
+                  sys.exit(f'MOD ERROR: not found {pattern} in {path}')
+              open(path, 'w', encoding='utf-8').write(s)
+              print('OK', path, pattern)
+
+          base = 'TMessagesProj/src/main/java/org/telegram/'
+          api_id = os.environ['API_ID'].strip()
+          api_hash = os.environ['API_HASH'].strip()
+          if not api_id.isdigit() or not api_hash:
+              sys.exit('MOD ERROR: add secrets API_ID and API_HASH')
+
+          bv = base + 'messenger/BuildVars.java'
+          patch(bv, r'APP_ID\s*=\s*\d+', lambda m: 'APP_ID = ' + api_id)
+          patch(bv, r'APP_HASH\s*=\s*"[^"]*"', lambda m: 'APP_HASH = "' + api_hash + '"')
+
+          # install next to the official app
+          patch('gradle.properties', r'APP_PACKAGE=\S+', 'APP_PACKAGE=org.telegram.messenger.mod')
+          patch('TMessagesProj_App/google-services.json',
+                r'"package_name"\s*:\s*"org\.telegram\.messenger"',
+                '"package_name": "org.telegram.messenger.mod"', 0)
+          patch('TMessagesProj_App/build.gradle', r'abiFilters\s+"[^\n]*', 'abiFilters "arm64-v8a"', 0)
+
+          # online / offline dot on avatars in group chats
+          ir = base + 'messenger/ImageReceiver.java'
+          dot = '''public long modUserId;
+
+              private void modDot(Canvas canvas) {
+                  if (modUserId == 0) return;
+                  int acc = org.telegram.messenger.UserConfig.selectedAccount;
+                  org.telegram.tgnet.TLRPC.User u = MessagesController.getInstance(acc).getUser(modUserId);
+                  if (u == null || u.bot) return;
+                  boolean online = u.status != null && u.status.expires > org.telegram.tgnet.ConnectionsManager.getInstance(acc).getCurrentTime();
+                  float r = AndroidUtilities.dp(5.5f);
+                  float x = getImageX2() - r;
+                  float y = getImageY2() - r;
+                  android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                  p.setColor(org.telegram.ui.ActionBar.Theme.getColor(org.telegram.ui.ActionBar.Theme.key_windowBackgroundWhite));
+                  canvas.drawCircle(x, y, r, p);
+                  p.setColor(online ? 0xFF34C759 : 0xFF9E9E9E);
+                  canvas.drawCircle(x, y, r - AndroidUtilities.dp(1.5f), p);
+              }
+
+              public boolean draw(Canvas canvas) {
+                  boolean result = modDrawBase(canvas);
+                  modDot(canvas);
+                  return result;
+              }
+
+              private boolean modDrawBase(Canvas canvas) {'''
+          patch(ir, r'public boolean draw\(Canvas canvas\)\s*\{', lambda m: dot)
+
+          patch(base + 'ui/Cells/ChatMessageCell.java',
+                r'public ImageReceiver getAvatarImage\(\)\s*\{',
+                lambda m: m.group(0) + '\n        if (avatarImage != null) avatarImage.modUserId = currentUser != null ? currentUser.id : 0;')
+
+          # highest screen refresh rate
+          hz = '''
+                  if (android.os.Build.VERSION.SDK_INT >= 23) {
+                      android.view.Display.Mode best = getWindowManager().getDefaultDisplay().getMode();
+                      for (android.view.Display.Mode m : getWindowManager().getDefaultDisplay().getSupportedModes()) {
+                          if (m.getPhysicalWidth() == best.getPhysicalWidth() && m.getRefreshRate() > best.getRefreshRate()) best = m;
+                      }
+                      android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+                      lp.preferredDisplayModeId = best.getModeId();
+                      getWindow().setAttributes(lp);
+                  }'''
+          patch(base + 'ui/LaunchActivity.java', r'super\.onCreate\(\w+\);', lambda m: m.group(0) + hz)
+
+          # Material 3 shapes: pill buttons, rounder cards and popups
+          dp = 'org.telegram.messenger.AndroidUtilities.dp'
+          patch(base + 'ui/ActionBar/Theme.java',
+                r'static \w+ create(?:SimpleSelector)?RoundRectDrawable\((?:int|float) (\w+),[^)]*\)\s*\{',
+                lambda m: m.group(0) + f'\n        if ({m.group(1)} >= {dp}(4) && {m.group(1)} < {dp}(16)) {m.group(1)} = {dp}(20);', 0)
+
+          # Material 3 switch
+          switch = '''
+                  if (getVisibility() != VISIBLE) return;
+                  float w = Math.min(getMeasuredWidth(), org.telegram.messenger.AndroidUtilities.dp(37));
+                  float h = Math.min(getMeasuredHeight(), org.telegram.messenger.AndroidUtilities.dp(22));
+                  float left = (getMeasuredWidth() - w) / 2f, top = (getMeasuredHeight() - h) / 2f;
+                  float line = org.telegram.messenger.AndroidUtilities.dp(2);
+                  int on = org.telegram.ui.ActionBar.Theme.getColor(org.telegram.ui.ActionBar.Theme.key_switchTrackChecked);
+                  int off = org.telegram.ui.ActionBar.Theme.getColor(org.telegram.ui.ActionBar.Theme.key_switchTrack);
+                  android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                  android.graphics.RectF box = new android.graphics.RectF(left + line / 2, top + line / 2, left + w - line / 2, top + h - line / 2);
+                  p.setColor(androidx.core.graphics.ColorUtils.blendARGB(off & 0x33ffffff, on, progress));
+                  canvas.drawRoundRect(box, h / 2, h / 2, p);
+                  p.setStyle(android.graphics.Paint.Style.STROKE);
+                  p.setStrokeWidth(line);
+                  p.setColor(androidx.core.graphics.ColorUtils.blendARGB(off, on, progress));
+                  canvas.drawRoundRect(box, h / 2, h / 2, p);
+                  p.setStyle(android.graphics.Paint.Style.FILL);
+                  p.setColor(androidx.core.graphics.ColorUtils.blendARGB(off, 0xffffffff, progress));
+                  canvas.drawCircle(left + h / 2 + (w - h) * progress, top + h / 2, h * (0.25f + 0.11f * progress), p);
+                  if (true) return;'''
+          patch(base + 'ui/Components/Switch.java',
+                r'protected void onDraw\(Canvas canvas\)\s*\{', lambda m: m.group(0) + switch)
+
+          # Material 3 colors
+          import colorsys, glob
+          HUE = 256 / 360   # accent hue: 256 purple, 215 blue, 140 green
+
+          def m3(key, c):
+              a = (c >> 24) & 255
+              r, g, b = (c >> 16) & 255, (c >> 8) & 255, c & 255
+              h, l, s = colorsys.rgb_to_hls(r / 255, g / 255, b / 255)
+              is_bg = ('Background' in key or key.startswith('actionBarDefault')) and not re.search('Text|Icon|Title|Selector', key)
+              if is_bg and a == 255 and l > 0.97:
+                  return 0xFFFEF7FF
+              if is_bg and a == 255 and l > 0.90 and s < 0.35:
+                  return 0xFFF3EDF7
+              if is_bg and a == 255 and l < 0.22:
+                  return 0xFF141218 if l < 0.12 else 0xFF211F26
+              blue = 0.50 <= h <= 0.68
+              out_green = key.startswith('chat_out') and 0.20 <= h < 0.50
+              if s > 0.25 and (blue or out_green):
+                  r, g, b = (round(v * 255) for v in colorsys.hls_to_rgb(HUE, l, s * 0.6))
+              return (a << 24) | (r << 16) | (g << 8) | b
+
+          def recolor(path, pattern, convert):
+              s = open(path, encoding='latin-1', newline='').read()
+              s, n = re.subn(pattern, convert, s, flags=re.M)
+              open(path, 'w', encoding='latin-1', newline='').write(s)
+              print('COLORS', path, n)
+              return n
+
+          total = recolor(base + 'ui/ActionBar/ThemeColors.java',
+              r'(\[key_(\w+)\]\s*=\s*)0x([0-9a-fA-F]{8})',
+              lambda m: m.group(1) + '0x%08x' % m3(m.group(2), int(m.group(3), 16)))
+          if total == 0:
+              sys.exit('MOD ERROR: theme colors not found')
+
+          def attheme(m):
+              v = m3(m.group(1), int(m.group(2)) & 0xFFFFFFFF)
+              return m.group(1) + '=' + str(v - 0x100000000 if v > 0x7FFFFFFF else v)
+
+          for f in glob.glob('TMessagesProj/src/main/assets/*.attheme'):
+              recolor(f, r'^(\w+)=(-?\d+)', attheme)
+          EOF
+          python3 mod.py
+
+      - name: Build APK
+        working-directory: tg
+        run: bash gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon -Dorg.gradle.jvmargs=-Xmx6g
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: telegram-mod
+          path: tg/TMessagesProj_App/build/outputs/apk/**/*.apk
